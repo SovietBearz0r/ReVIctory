@@ -531,6 +531,12 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Whether one of a title pipeline's shaders is among `hashes` (as the log
+/// names them). `this` is one of ours and alive, or null.
+pub(crate) fn has_shader(this: This, hashes: &[&str]) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|shader| hashes.contains(&shader.hash.as_str()))
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
