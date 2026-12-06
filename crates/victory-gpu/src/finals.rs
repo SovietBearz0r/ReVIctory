@@ -137,6 +137,43 @@ pub(crate) fn touches(from: usize, to: usize) -> bool {
     from < to && from < SPAN[1].load(Relaxed) && to > SPAN[0].load(Relaxed)
 }
 
+/// Whether active final ranges cover the title memory `[from, from + len)`
+/// without a gap, `from` named as the CPU does (a Window-A address): the
+/// title has finished writing it and will not write it again until a release
+/// ends the ranges. A texture's bytes often span several streamed chunks, so
+/// the ranges are taken together; a range is asked about at its Window-B
+/// alias if Window A maps it there (the pager copies A into B;
+/// `streamed_placed` keeps finals at B). False for an empty range, with final
+/// ranges untracked, and where no set of them covers it: callers treat that
+/// as "not known to be final".
+pub(crate) fn whole(from: usize, len: usize) -> bool {
+    if len == 0 || !on() {
+        return false;
+    }
+    let Some(to) = from.checked_add(len) else {
+        return false;
+    };
+    let (mut at, end) = match stream_alias(from) {
+        Some(bound) => (bound, bound.saturating_add(len)),
+        None => (from, to),
+    };
+    let map = finals_read();
+    // (Ranges are disjoint and keyed by their start: the one that covers an
+    // address is the last one that starts at or before it.)
+    loop {
+        let Some((_, f)) = map.range(..=at).next_back() else {
+            return false;
+        };
+        if f.start > at || f.end <= at {
+            return false;
+        }
+        at = f.end;
+        if at >= end {
+            return true;
+        }
+    }
+}
+
 fn finals_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
     FINALS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -754,8 +791,17 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    /// The pager's windows (Window A -> Window B) are one per process: the
+    /// tests that place streamed chunks take turns, so one does not move the
+    /// windows under another's `whole` (which maps through them).
+    fn streamed_turns() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn streamed_and_wcheap_final_lifecycle() {
+        let _turn = streamed_turns();
         // Use a high synthetic address range disjoint from any real heap.
         let win_a = 0x7000_0000_0000usize;
         let win_b = 0x7100_0000_0000usize;
@@ -817,5 +863,84 @@ mod tests {
         wc_locked(wc_ptr, wc_len, 2);
         assert!(!is_held(&held, wc_ptr, wc_ptr + wc_len));
         wc_released(wc_ptr, wc_len);
+    }
+
+    /// `whole` answers for exactly the range the active final ranges cover,
+    /// taken together across a texture's several chunks, at both the Window-A
+    /// address the CPU names and its Window-B alias; a copy of that range may
+    /// be let go (its bytes can be read again), and after the title writes it
+    /// the answer is no (its old bytes are no longer there).
+    #[test]
+    fn a_final_range_covers_what_a_copy_may_be_read_again_for() {
+        let _turn = streamed_turns();
+        let (win_a, win_b) = (0x7300_0000_0000usize, 0x7400_0000_0000usize);
+        let wins = StreamWindows { cpu: win_a, size: 0x1000_0000, gpu: win_b };
+        let at_a = win_a + 0x20_0000;
+        let at_b = win_b + 0x20_0000;
+        let len = 0x8000usize;
+        // A texture's bytes often span several streamed chunks: two adjacent
+        // ones cover it together.
+        streamed_placed(wins, &[(at_a, len / 2), (at_a + len / 2, len / 2)]);
+
+        // The whole of it, and no more, is final.
+        assert!(whole(at_a, len));
+        assert!(whole(at_b, len));
+        assert!(whole(at_a + 0x100, len - 0x100));
+        assert!(!whole(at_a, len + 1));
+        assert!(!whole(at_a - 1, len));
+        assert!(!whole(at_a + len, 0x100));
+        assert!(!whole(at_a, 0));
+
+        // A gap between two final ranges is not covered.
+        let gap_a = at_a + 0x1_0000;
+        streamed_placed(wins, &[(gap_a, 0x2000), (gap_a + 0x3000, 0x2000)]);
+        assert!(!whole(gap_a, 0x5000));
+        assert!(whole(gap_a, 0x2000));
+        streamed_released(wins, gap_a, 0x5000);
+
+        // A title write over it ends the range: the copy's old bytes are not
+        // what the title has any more, so a release may not call them final.
+        written(at_a + 0x1000, 0x1000);
+        assert!(!whole(at_a, len));
+        assert!(!whole(at_a + 0x800, 0x100));
+
+        // A new placement (the title filling it again) makes it final anew.
+        streamed_filled(wins, at_a, len);
+        assert!(whole(at_a, len));
+        streamed_released(wins, at_a, len);
+    }
+
+    /// The fallback: after a rewrite, a read of title memory returns the new
+    /// bytes, which is what a host copy let go for is made from again.
+    #[test]
+    #[cfg(windows)]
+    fn after_a_rewrite_a_read_of_title_memory_is_the_new_bytes() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: a fresh allocation of four pages, ours alone.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!at.is_null(), "a page of title memory for the test");
+        let len = 0x2000usize;
+        // SAFETY: inside the allocation.
+        unsafe { at.write_bytes(b'A', len) };
+        let final_at = at as usize;
+        make(Class::Streamed, final_at, final_at + len, final_at);
+        assert!(whole(final_at, len));
+        let read = |at: *const u8, len: usize| {
+            let mut bytes = vec![0u8; len];
+            assert!(crate::host::read_into(at, &mut bytes), "title memory is mapped");
+            bytes
+        };
+        assert!(read(at, len).iter().all(|&b| b == b'A'), "the copy's bytes, read again");
+
+        // The title rewrites it: the range is no longer final, and what a read
+        // gives is the new bytes (a copy made again is filled from them).
+        // SAFETY: inside the allocation.
+        unsafe { at.write_bytes(b'B', len) };
+        written(final_at, len);
+        assert!(!whole(final_at, len), "a rewritten range is not final");
+        assert!(read(at, len).iter().all(|&b| b == b'B'), "a read after the rewrite is the new bytes");
+
+        // SAFETY: the allocation above, released once.
+        unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
     }
 }

@@ -3532,6 +3532,249 @@ fn title_census() {
     );
 }
 
+/// Whether the host copies of textures the title fills may be let go as
+/// soon as nothing names them, while the title's bytes they hold are final
+/// ([`release_final_copies`]). On by default;
+/// `VICTORY_HOST_COPY_RELEASE=0` lets the sweep go by its idle times alone,
+/// as before.
+#[cfg(windows)]
+fn release_final_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_HOST_COPY_RELEASE").is_none_or(|v| v != "0");
+        if on && !crate::finals::on() {
+            tracing::info!(
+                "host copy release: nothing is let go after upload: final ranges are not tracked (VICTORY_FINALS=1 \
+                 tracks them; VICTORY_HOST_COPY_RELEASE=0 turns the release off)"
+            );
+        }
+        on
+    })
+}
+
+/// The facts a host copy's release after upload weighs, all of one copy: the
+/// pure decision is [`only_a_cache`].
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cache {
+    /// Its contents come from title memory (`HostTexture::filled`).
+    pub(crate) filled: bool,
+    /// Made level by level without memory of its own (`crate::tiles`).
+    pub(crate) level_by_level: bool,
+    /// Its larger levels come from the store, not from title memory.
+    pub(crate) from_store: bool,
+    /// The host GPU copied into it, or rendered to it: title memory never
+    /// holds those bytes, so a read would not bring them back.
+    pub(crate) host_wrote: bool,
+    /// A list not yet reset or a descriptor slot holds it.
+    pub(crate) held: bool,
+    /// Nothing asked for it for the guard time and frames
+    /// ([`FINAL_IDLE_MS`]).
+    pub(crate) idle: bool,
+    /// One final range covers the title memory it holds
+    /// (`crate::finals::whole`): the title will not write it until a release,
+    /// and it can be read again.
+    pub(crate) whole_final: bool,
+    /// All of that title memory is mapped now.
+    pub(crate) mapped: bool,
+}
+
+/// Whether a host copy is only a cache of title memory that can be read again
+/// as it is, so it may be let go as soon as nothing names it: its bytes come
+/// from title memory (not from the host GPU or the store), it is not made
+/// level by level, no list and no slot holds it, nothing asked for it for the
+/// guard time, and one final range (`crate::finals::whole`) covers title
+/// memory that is all mapped now. The next use makes the copy anew and reads
+/// all of it from title memory again.
+pub(crate) fn only_a_cache(c: Cache) -> bool {
+    c.filled
+        && !c.level_by_level
+        && !c.from_store
+        && !c.host_wrote
+        && !c.held
+        && c.idle
+        && c.whole_final
+        && c.mapped
+}
+
+/// How long nothing may have asked for a copy before [`release_final_copies`]
+/// lets it go, in milliseconds, and how many frames. This is the guard
+/// [`let_go_idle`] gives a thread that asked for a host copy and has not yet
+/// recorded its use (the sweep never goes under a second); two seconds keep
+/// a texture used every frame or every other one from being made and read
+/// again between two of its uses.
+#[cfg(windows)]
+const FINAL_IDLE_MS: u64 = 2_000;
+#[cfg(windows)]
+const FINAL_IDLE_FRAMES: u64 = 4;
+
+/// Since the start: host copies let go because their title memory was final
+/// and nothing named them ([`release_final_copies`]), and their bytes.
+#[cfg(windows)]
+static RELEASED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Why [`release_final_copy`] did not let a copy go, since the start, in the
+/// order of the log line: copies looked at (the staging pass and the sweep's
+/// walk), of them those a list or slot holds, not only a cache, whose title
+/// memory is not final, and final but not all mapped.
+#[cfg(windows)]
+static RELEASE_REFUSED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// For the memory line: the host copies [`release_final_copies`] let go, and
+/// their bytes.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn released_after_upload() -> [u64; 2] {
+    [RELEASED[0].load(std::sync::atomic::Ordering::Relaxed), RELEASED[1].load(std::sync::atomic::Ordering::Relaxed)]
+}
+
+/// For the memory line: [`RELEASE_REFUSED`].
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn release_refused() -> [u64; 5] {
+    RELEASE_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Copies [`release_final_copy`] may still let go this sweep, and the most a
+/// sweep may: a burst of thousands of the card's textures destroyed at once
+/// stalls it, as the sweep's own limit says. Refilled by [`let_go_idle`].
+#[cfg(windows)]
+static RELEASE_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+const RELEASE_MOST: usize = 512;
+
+/// The title memory the host copy `host` of `r` was filled from, if the title
+/// placed the texture in its memory (the kind title memory is final for):
+/// the address the CPU names, and the bytes the copy holds from its first
+/// level on.
+#[cfg(windows)]
+fn copy_source(r: &Resource, host: &HostTexture) -> Option<(usize, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !r.host.placed.load(Relaxed) || host.tiled.is_some() {
+        return None;
+    }
+    let bytes = placed_bytes_from(&r.desc.words(), host.base)?;
+    Some((r.data() as usize, bytes))
+}
+
+/// Lets the host copy of title texture `at` go if it is only a cache of
+/// title memory that is final now ([`only_a_cache`]): its bytes can be read
+/// again, so a later use makes the copy anew and uploads all of it from title
+/// memory. Returns the bytes it gave back. Callers hold the table's lock (the
+/// address is live) and have asked nothing else of the copy.
+#[cfg(windows)]
+fn release_final_copy(at: usize) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    RELEASE_REFUSED[0].fetch_add(1, Relaxed);
+    // SAFETY: as in `let_go_idle` (the table's lock is held).
+    let r = unsafe { &*(at as *const Resource) };
+    let used = r.host.used.load(Relaxed);
+    if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+        return None;
+    }
+    // (Nothing asked for it lately: the translation threads' guard.)
+    if !crate::host::long_ago(used, FINAL_IDLE_MS, FINAL_IDLE_FRAMES) {
+        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+        return None;
+    }
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (host, _) = made.as_ref()?;
+    let (from, bytes) = copy_source(r, host)?;
+    let held = std::sync::Arc::strong_count(host) != 1 || crate::host::references(&host.texture) != 1;
+    let mut facts = Cache {
+        filled: host.filled,
+        level_by_level: host.tiled.is_some(),
+        from_store: host.prefill.lock().is_ok_and(|p| p.is_some()) || host.prefilled.load(Relaxed) > 0,
+        host_wrote: false,
+        held,
+        idle: true,
+        whole_final: false,
+        mapped: false,
+    };
+    if held {
+        RELEASE_REFUSED[1].fetch_add(1, Relaxed);
+        return None;
+    }
+    if !only_a_cache(facts) {
+        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+        return None;
+    }
+    if !crate::finals::whole(from, bytes as usize) {
+        RELEASE_REFUSED[3].fetch_add(1, Relaxed);
+        return None;
+    }
+    facts.whole_final = true;
+    facts.mapped = title_backing(r, host) == crate::vram::Backing::Held;
+    if !facts.mapped {
+        RELEASE_REFUSED[4].fetch_add(1, Relaxed);
+        return None;
+    }
+    if !only_a_cache(facts) {
+        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+        return None;
+    }
+    // (At most so many a sweep: the sweep's own limit, for the same reason.)
+    if RELEASE_LEFT.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_err() {
+        return None;
+    }
+    let (host, _) = made.take()?;
+    // Under the lock: the next use must not find the staging state of the
+    // texture let go (it says "uploaded").
+    crate::texture::unstage(at as This);
+    r.host.wanted.store(u32::MAX, Relaxed);
+    r.host.gone.store(true, Relaxed);
+    KINDS[2].fetch_add(1, Relaxed);
+    KINDS[3].fetch_add(host.bytes, Relaxed);
+    if !host.retired_counted.swap(true, Relaxed) {
+        RETIRED_TEXTURE_BYTES.fetch_add(host.bytes, Relaxed);
+    }
+    let given = host.bytes;
+    RELEASED[0].fetch_add(1, Relaxed);
+    RELEASED[1].fetch_add(given, Relaxed);
+    crate::vram::let_go(1, given, false);
+    crate::host::retire(host);
+    Some(given)
+}
+
+/// Lets go of the host copies of textures the title fills that are only
+/// caches of final title memory ([`only_a_cache`]), right after their upload
+/// rather than after the sweep's idle times: the textures with a staging
+/// buffer are those a list asked to upload lately
+/// (`crate::texture::staged_resources`), and of them those nothing names any
+/// more and whose bytes are final go. [`let_go_idle`]'s walk in parts looks
+/// at the rest in turn. Called once a second with the sweep;
+/// `VICTORY_HOST_COPY_RELEASE=0` lets nothing go.
+#[cfg(windows)]
+fn release_final_copies() {
+    if !release_final_on() {
+        return;
+    }
+    let staged = crate::texture::staged_resources();
+    if staged.is_empty() {
+        return;
+    }
+    let (mut went, mut bytes, mut first) = (0u64, 0u64, 0usize);
+    // (Only those still in the table: a texture leaves it before it is freed.)
+    in_parts_of(&TEXTURES, &TEXTURES_WANTED, table_parts(), &staged, |&at| at, |&at| {
+        if let Some(given) = release_final_copy(at) {
+            went += 1;
+            bytes += given;
+            if first == 0 {
+                first = at;
+            }
+        }
+        true
+    });
+    if went > 0 {
+        crate::host::trail(|| {
+            format!(
+                "release: {went} host copies of textures the title fills, only caches of final title memory, let go after \
+                 upload ({} KiB); the first: title texture {first:#x}",
+                bytes >> 10
+            )
+        });
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -3545,6 +3788,11 @@ fn title_census() {
 ///   it (a slot keeps what it views, `HostHeap::kept`), so no shader can
 ///   read it through a slot made earlier, by a table or by an index;
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+///
+/// And, before that, a copy nothing names whose title memory is final and all
+/// mapped goes as soon as it was not asked for for `FINAL_IDLE_MS` and
+/// `FINAL_IDLE_FRAMES` ([`release_final_copy`], `VICTORY_HOST_COPY_RELEASE`):
+/// it is only a cache of bytes title memory can give again.
 ///
 /// The next use makes the host copy anew and uploads the title's memory
 /// again (its staging state goes with it). The title resource stays: its
@@ -3563,6 +3811,7 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    RELEASE_LEFT.store(RELEASE_MOST, Relaxed);
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3639,6 +3888,10 @@ pub(crate) fn let_go_idle() {
     let title = drain && crate::vram::title_frees();
     #[cfg(feature = "diagnostics")]
     title_census();
+    // The copies nothing names any more whose title memory is final: let go
+    // after their upload, not after the idle time under the card's line
+    // (`VICTORY_HOST_COPY_RELEASE`).
+    release_final_copies();
     if title && !empties_only {
         shrink_held(most);
     }
@@ -3787,7 +4040,17 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            return true;
+        }
+        // Under the card's line a copy is kept while its texture may be used
+        // again; one that is only a cache of final title memory goes after
+        // its upload instead ([`release_final_copy`], here on the walk in
+        // parts, which looks at every texture in turn).
+        if !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if part == PART && release_final_on() && crate::host::long_ago(used, FINAL_IDLE_MS, FINAL_IDLE_FRAMES) {
+                release_final_copy(at);
+            }
             return true;
         }
         let gone = {

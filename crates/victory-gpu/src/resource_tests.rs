@@ -1945,3 +1945,31 @@ fn what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier() {
     submit(reads(streamed));
     assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
 }
+
+/// A host copy goes after its upload only while it is a pure cache of title
+/// memory that is final and mapped now and that nothing names: each fact
+/// that would make a read give something else, or lose something, keeps it.
+#[cfg(windows)]
+#[test]
+fn a_host_copy_goes_after_upload_only_as_a_cache_of_final_title_memory() {
+    let cache = Cache {
+        filled: true,
+        idle: true,
+        whole_final: true,
+        mapped: true,
+        ..Cache::default()
+    };
+    assert!(only_a_cache(cache), "a filled copy of final mapped title memory, held by nothing");
+    for (what, kept) in [
+        ("not filled", Cache { filled: false, ..cache }),
+        ("made level by level", Cache { level_by_level: true, ..cache }),
+        ("filled from the store", Cache { from_store: true, ..cache }),
+        ("the host wrote into it", Cache { host_wrote: true, ..cache }),
+        ("a list or a slot holds it", Cache { held: true, ..cache }),
+        ("something asked for it lately", Cache { idle: false, ..cache }),
+        ("its title memory is not final", Cache { whole_final: false, ..cache }),
+        ("its title memory is not all mapped", Cache { mapped: false, ..cache }),
+    ] {
+        assert!(!only_a_cache(kept), "{what}: it is not only a cache");
+    }
+}

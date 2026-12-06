@@ -1125,6 +1125,20 @@ fn log_memory() {
         windows[3],
         mb(crate::host::available_ram().unwrap_or(0)),
     );
+    let released = crate::resource::released_after_upload();
+    let refused = crate::resource::release_refused();
+    tracing::info!(
+        "host copies of textures let go after upload, since the start (the switch is VICTORY_HOST_COPY_RELEASE; 0: \
+         after their idle time, as before): {} {:.0} MB; looked at {}: {} held by a list or a slot, {} not only a \
+         cache, {} not final in title memory, {} final but not all mapped",
+        released[0],
+        mb(released[1]),
+        refused[0],
+        refused[1],
+        refused[2],
+        refused[3],
+        refused[4],
+    );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
          left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \

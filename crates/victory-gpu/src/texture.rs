@@ -2506,6 +2506,15 @@ pub(crate) fn unstage(resource: This) {
     }
 }
 
+/// The title resources whose staging buffers are alive: those a list asked to
+/// upload lately (`crate::resource::release_final_copies` looks at their host
+/// copies, which may be let go after their upload once their title memory is
+/// final).
+pub(crate) fn staged_resources() -> Vec<usize> {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().map(|map| map.keys().copied().collect()).unwrap_or_default()
+}
+
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
