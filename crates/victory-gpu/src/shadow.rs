@@ -5600,7 +5600,7 @@ impl Shadow {
             return false;
         }
         let (from, to) = self.inside(address, len);
-        from < to && crate::finals::whole(self.start as usize + from, to - from)
+        from < to && crate::finals::whole_for(crate::finals::Site::Compare, self.start as usize + from, to - from)
     }
 
     /// [`relay`]: the declared range `[address, address + len)` of a copy

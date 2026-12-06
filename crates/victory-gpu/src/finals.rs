@@ -17,6 +17,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, RwLock};
 
+/// Why [`whole`]/[`whole_class`] say no (`VICTORY_FINALS_COVERAGE_LOG=1`,
+/// `VICTORY_FINALS_COVERAGE_RANGES=1`): a diagnostic of the range ledger, not
+/// part of the rules. See the module's notes.
+pub(crate) mod coverage;
+pub(crate) use coverage::Site;
+
 /// Opt-in switch (`VICTORY_FINALS=1`; off by default because under heavy
 /// driving streaming the global `FINALS` `RwLock` contends across `soft`
 /// remaps, `uma_hooks`, and submission prep workers while mixed loose windows
@@ -146,32 +152,50 @@ pub(crate) fn touches(from: usize, to: usize) -> bool {
 /// `streamed_placed` keeps finals at B). False for an empty range, with final
 /// ranges untracked, and where no set of them covers it: callers treat that
 /// as "not known to be final".
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn whole(from: usize, len: usize) -> bool {
-    if len == 0 || !on() {
+    whole_for(Site::Other, from, len)
+}
+
+/// [`whole`] for a named rule ([`Site`]): a miss is recorded, when
+/// `VICTORY_FINALS_COVERAGE_LOG=1`, with what the ledger does not cover.
+pub(crate) fn whole_for(site: Site, from: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if !on() {
+        coverage::note_miss(site, from, len, false);
         return false;
     }
     let Some(to) = from.checked_add(len) else {
+        coverage::note_invalid(site, from, len);
         return false;
     };
-    let (mut at, end) = match stream_alias(from) {
-        Some(bound) => (bound, bound.saturating_add(len)),
-        None => (from, to),
-    };
-    let map = finals_read();
-    // (Ranges are disjoint and keyed by their start: the one that covers an
-    // address is the last one that starts at or before it.)
-    loop {
-        let Some((_, f)) = map.range(..=at).next_back() else {
-            return false;
+    let whole = {
+        let (mut at, end) = match stream_alias(from) {
+            Some(bound) => (bound, bound.saturating_add(len)),
+            None => (from, to),
         };
-        if f.start > at || f.end <= at {
-            return false;
+        let map = finals_read();
+        // (Ranges are disjoint and keyed by their start: the one that covers an
+        // address is the last one that starts at or before it.)
+        loop {
+            let Some((_, f)) = map.range(..=at).next_back() else {
+                break false;
+            };
+            if f.start > at || f.end <= at {
+                break false;
+            }
+            at = f.end;
+            if at >= end {
+                break true;
+            }
         }
-        at = f.end;
-        if at >= end {
-            return true;
-        }
+    };
+    if !whole {
+        coverage::note_miss(site, from, len, true);
     }
+    whole
 }
 
 /// The class of the active final ranges that cover `[from, from + len)`
@@ -185,32 +209,60 @@ pub(crate) fn whole(from: usize, len: usize) -> bool {
 /// (`crate::title_pages`), whatever else covers it. `None` with final ranges
 /// untracked, for an empty range, and where no set of them covers it:
 /// callers treat that as "not known to be final".
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn whole_class(from: usize, len: usize) -> Option<Class> {
-    if len == 0 || !on() {
+    whole_class_for(Site::Other, from, len)
+}
+
+/// [`whole_class`] for a named rule ([`Site`]): a miss is recorded, when
+/// `VICTORY_FINALS_COVERAGE_LOG=1`, with what the ledger does not cover.
+pub(crate) fn whole_class_for(site: Site, from: usize, len: usize) -> Option<Class> {
+    if len == 0 {
         return None;
     }
-    let to = from.checked_add(len)?;
-    let (mut at, end) = match stream_alias(from) {
-        Some(bound) => (bound, bound.checked_add(len)?),
-        None => (from, to),
-    };
-    let map = finals_read();
-    let mut class = Class::Streamed;
-    loop {
-        // (Ranges are disjoint and keyed by their start: the one that
-        // covers an address is the last one that starts at or before it.)
-        let (_, f) = map.range(..=at).next_back()?;
-        if f.start > at || f.end <= at {
-            return None;
-        }
-        if f.class == Class::WcHeap {
-            class = Class::WcHeap;
-        }
-        at = f.end;
-        if at >= end {
-            return Some(class);
-        }
+    if !on() {
+        coverage::note_miss(site, from, len, false);
+        return None;
     }
+    let Some(to) = from.checked_add(len) else {
+        coverage::note_invalid(site, from, len);
+        return None;
+    };
+    let class = {
+        let (mut at, end) = match stream_alias(from) {
+            Some(bound) => match bound.checked_add(len) {
+                Some(end) => (bound, end),
+                None => {
+                    coverage::note_invalid(site, from, len);
+                    return None;
+                }
+            },
+            None => (from, to),
+        };
+        let map = finals_read();
+        let mut class = Class::Streamed;
+        loop {
+            // (Ranges are disjoint and keyed by their start: the one that
+            // covers an address is the last one that starts at or before it.)
+            let Some((_, f)) = map.range(..=at).next_back() else {
+                break None;
+            };
+            if f.start > at || f.end <= at {
+                break None;
+            }
+            if f.class == Class::WcHeap {
+                class = Class::WcHeap;
+            }
+            at = f.end;
+            if at >= end {
+                break Some(class);
+            }
+        }
+    };
+    if class.is_none() {
+        coverage::note_miss(site, from, len, true);
+    }
+    class
 }
 
 fn finals_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
@@ -278,6 +330,10 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize) -> u64
     STATS[4].fetch_add(1, Relaxed);
     SPAN[0].fetch_min(start, Relaxed);
     SPAN[1].fetch_max(end, Relaxed);
+    coverage::made(
+        if class == Class::WcHeap { coverage::MadeBy::WcHeap } else { coverage::MadeBy::Fill },
+        1,
+    );
     generation
 }
 
@@ -428,6 +484,7 @@ pub fn streamed_placed(windows: StreamWindows, chunks: &[(usize, usize)]) {
         SPAN[0].fetch_min(min_start, Relaxed);
         SPAN[1].fetch_max(max_end, Relaxed);
     }
+    coverage::made(coverage::MadeBy::Placement, added);
 }
 
 /// Streamed chunk release hook: ends any final range over the released chunk.
@@ -799,6 +856,10 @@ pub(crate) fn refresh_whole(
 
 /// Logs per-frame final-range savings on the periodic stats line.
 pub(crate) fn line(frames: f64) {
+    // (Before the early returns: the coverage line must still be said when no
+    // range is live, which is exactly the "ledger does not contain the pages"
+    // case.)
+    coverage::line(frames);
     if !on() || frames <= 0.0 {
         return;
     }

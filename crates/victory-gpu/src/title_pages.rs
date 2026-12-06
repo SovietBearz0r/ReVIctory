@@ -337,7 +337,7 @@ pub(crate) fn uploaded(at: usize, len: usize) {
         let region = region.as_ref();
         let page_to = page.saturating_add(PAGE);
         let facts = Facts {
-            final_class: crate::finals::whole_class(page, PAGE),
+            final_class: crate::finals::whole_class_for(crate::finals::Site::TitlePages, page, PAGE),
             write_combined: region.is_some_and(Region::write_combined)
                 || crate::watch::write_combined(page, page_to),
             gpu_writes: crate::watch::gpu_only(page, page_to) || mapped_for_gpu(page, page_to),
@@ -641,8 +641,7 @@ mod tests {
     /// are and both the second's and the run's totals.
     #[test]
     fn the_line_counts_every_reason_and_both_totals() {
-        let mut second = Counts::default();
-        second.uploads = 3;
+        let mut second = Counts { uploads: 3, ..Counts::default() };
         second.give(8, 8 * PAGE as u64);
         second.already_out = 2;
         second.failed = 1;

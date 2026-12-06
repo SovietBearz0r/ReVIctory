@@ -3882,7 +3882,7 @@ fn release_final_copy(at: usize) -> Option<u64> {
         counted(NOT_TRACKED);
         return None;
     }
-    facts.whole_final = crate::finals::whole(from, bytes as usize);
+    facts.whole_final = crate::finals::whole_for(crate::finals::Site::HostCopy, from, bytes as usize);
     if !facts.whole_final {
         counted(NOT_FINAL);
         return None;
