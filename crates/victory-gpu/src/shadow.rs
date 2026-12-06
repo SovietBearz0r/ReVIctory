@@ -2688,8 +2688,77 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// on the CPU (copies not in the card's memory): bytes snapshotted in
 /// windows outside buffers and in title buffers' copies; bytes compared in
 /// windows, in buffers' copies, and of those in copies of 1 MiB or more;
-/// ranges compared in windows and in buffers' copies.
-static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// ranges compared in windows and in buffers' copies; and the bytes and
+/// ranges of each of the last two that `crate::finals` proved final and so
+/// were not compared ([`skip_final_compare`]).
+static BACK_CLASS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Whether a shader-declared range whose title memory [`crate::finals`]
+/// proves final is left out of the CPU's search for what the card wrote:
+/// no shader write can land in it, so the compare would find nothing and
+/// only costs the snapshot taken for it and the search of the batch. On by
+/// default; `VICTORY_SKIP_FINAL_COMPARE=0` compares every range, as before.
+/// Logged once, when on.
+pub(crate) fn skip_final_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_FINAL_COMPARE").is_none_or(|v| v != "0");
+        if on {
+            tracing::info!(
+                "shader-written ranges `finals` proves final are not compared on the CPU (VICTORY_SKIP_FINAL_COMPARE=0 disables)"
+            );
+        }
+        on
+    })
+}
+
+/// What [`compare_plan`] leaves of a batch of shader-declared ranges.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ComparePlan {
+    /// The ranges (absolute title addresses) the CPU must still compare.
+    pub(crate) compare: Vec<(usize, usize)>,
+    /// The ranges [`crate::finals::whole`] proved final, left out.
+    pub(crate) skipped: Vec<(usize, usize)>,
+}
+
+impl ComparePlan {
+    /// Bytes to compare.
+    #[cfg(test)]
+    pub(crate) fn compared_bytes(&self) -> u64 {
+        self.compare.iter().map(|&(from, to)| (to - from) as u64).sum()
+    }
+
+    /// Bytes left out because they are final.
+    #[cfg(test)]
+    pub(crate) fn skipped_bytes(&self) -> u64 {
+        self.skipped.iter().map(|&(from, to)| (to - from) as u64).sum()
+    }
+}
+
+/// Splits `ranges` (absolute title addresses, in order) into those the CPU
+/// must compare and those `whole` proves final without a gap. `skip` false
+/// keeps every range, as before ([`skip_final_compare`] off). A range with
+/// a gap between final ranges is compared whole: the compare is kept for
+/// everything `finals` does not cover. Pure, for the tests; the callers
+/// pass [`crate::finals::whole`].
+pub(crate) fn compare_plan(
+    ranges: Vec<(usize, usize)>,
+    skip: bool,
+    whole: impl Fn(usize, usize) -> bool,
+) -> ComparePlan {
+    let mut plan = ComparePlan::default();
+    for (from, to) in ranges {
+        if from >= to {
+            continue;
+        }
+        if skip && whole(from, to - from) {
+            plan.skipped.push((from, to));
+        } else {
+            plan.compare.push((from, to));
+        }
+    }
+    plan
+}
 
 /// Since the last frame-rate line, what refreshes copied ([`Shadow::update`]),
 /// bytes and microseconds (the threads' sum) of each kind: copies in the
@@ -2768,18 +2837,179 @@ pub(crate) fn back_line(frames: f64) {
         return;
     }
     let mb = |v: f64| v / (1 << 20) as f64;
+    let skip = skip_final_compare();
     tracing::info!(
         "shader writes looked for on the CPU per frame: {:.1} MB compared in {:.0} ranges of windows outside buffers ({:.1} MB \
-         snapshotted), {:.1} MB in {:.0} ranges of title buffers' copies ({:.1} MB snapshotted), of them {:.1} MB in copies \
-         of 1 MiB or more (VICTORY_CARD_BUFFERS_MIN_MB=1 would have the card look there)",
+         snapshotted, {:.1} MB in {:.0} ranges skipped as final), {:.1} MB in {:.0} ranges of title buffers' copies ({:.1} MB \
+         snapshotted, {:.1} MB in {:.0} ranges skipped as final), of them {:.1} MB in copies of 1 MiB or more \
+         (VICTORY_CARD_BUFFERS_MIN_MB=1 would have the card look there; VICTORY_SKIP_FINAL_COMPARE={})",
         mb(c[2]),
         c[5],
         mb(c[0]),
+        mb(c[7]),
+        c[8],
         mb(c[3]),
         c[6],
         mb(c[1]),
+        mb(c[9]),
+        c[10],
         mb(c[4]),
+        if skip { "on" } else { "off" },
     );
+}
+
+#[cfg(test)]
+mod compare_plan_tests {
+    use super::{ComparePlan, compare_plan};
+
+    /// Whether `ranges` (sorted, disjoint) cover `[from, to)` with no gap:
+    /// the model of [`crate::finals::whole`] the tests below use.
+    fn covered(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+        let mut at = from;
+        for &(start, end) in ranges {
+            if end <= at {
+                continue;
+            }
+            if start > at {
+                return false;
+            }
+            at = at.max(end);
+            if at >= to {
+                return true;
+            }
+        }
+        at >= to
+    }
+
+    fn plan(ranges: Vec<(usize, usize)>, finals: &[(usize, usize)], skip: bool) -> ComparePlan {
+        // (`whole` is asked with a length, as [`crate::finals::whole`] is.)
+        compare_plan(ranges, skip, |from, len| covered(finals, from, from + len))
+    }
+
+    /// A range one or more final ranges cover whole is skipped: no shader
+    /// write can land in it, so the compare would find nothing.
+    #[test]
+    fn a_range_covered_whole_by_final_ranges_is_skipped() {
+        let finals = [(0x1000, 0x2000), (0x2000, 0x3000)];
+        let got = plan(vec![(0x1000, 0x3000)], &finals, true);
+        assert!(got.compare.is_empty());
+        assert_eq!(got.skipped, [(0x1000, 0x3000)]);
+        assert_eq!(got.skipped_bytes(), 0x2000);
+        assert_eq!(got.compared_bytes(), 0);
+    }
+
+    /// A range with a gap between the final ranges is compared whole: the
+    /// compare is kept for everything `finals` does not cover.
+    #[test]
+    fn a_range_with_a_gap_is_compared() {
+        let finals = [(0x1000, 0x2000), (0x2400, 0x3000)];
+        let got = plan(vec![(0x1000, 0x3000)], &finals, true);
+        assert_eq!(got.compare, [(0x1000, 0x3000)]);
+        assert!(got.skipped.is_empty());
+    }
+
+    /// A batch that is part final and part open compares only the open
+    /// ranges, and skips the final ones.
+    #[test]
+    fn a_mixed_batch_compares_only_what_is_not_final() {
+        let finals = [(0x4000, 0x5000), (0x8000, 0x9000)];
+        let batch = vec![(0x1000, 0x2000), (0x4000, 0x5000), (0x8000, 0x9800), (0x9000, 0xa000)];
+        let got = plan(batch, &finals, true);
+        // (The third range starts final but ends in a gap: compared whole.)
+        assert_eq!(got.compare, [(0x1000, 0x2000), (0x8000, 0x9800), (0x9000, 0xa000)]);
+        assert_eq!(got.skipped, [(0x4000, 0x5000)]);
+    }
+
+    /// The plan's counters are the batch's: nothing is lost or counted
+    /// twice, in bytes and in ranges.
+    #[test]
+    fn the_counters_add_up_to_the_batch() {
+        let finals = [(0x4000, 0x5000), (0x8000, 0x9000), (0x9000, 0x9800)];
+        let batch = vec![(0x1000, 0x2000), (0x3000, 0x4000), (0x4000, 0x5000), (0x8000, 0x9800), (0xa000, 0xb000)];
+        let total_bytes: u64 = batch.iter().map(|&(from, to)| (to - from) as u64).sum();
+        let got = plan(batch.clone(), &finals, true);
+        assert_eq!(got.compared_bytes() + got.skipped_bytes(), total_bytes);
+        assert_eq!(got.compare.len() + got.skipped.len(), batch.len());
+        // Every byte is in exactly one of the two, and in its own range.
+        let mut seen: Vec<(usize, usize)> = got.compare.iter().chain(&got.skipped).copied().collect();
+        seen.sort_unstable();
+        let mut want = batch.clone();
+        want.sort_unstable();
+        assert_eq!(seen, want);
+    }
+
+    /// A landing note — what ends a final range when the card's bytes are
+    /// put into title memory (`watch::landing` -> `watch::writing` ->
+    /// `finals::written`) — takes the range out of the covered set, so it
+    /// is compared again.
+    #[test]
+    fn a_landing_note_forces_the_comparison_of_that_range() {
+        let mut finals = vec![(0x1000, 0x3000)];
+        let got = plan(vec![(0x1000, 0x3000)], &finals, true);
+        assert!(got.compare.is_empty());
+        // The card's bytes landed in it: the final range is ended.
+        finals.clear();
+        let got = plan(vec![(0x1000, 0x3000)], &finals, true);
+        assert_eq!(got.compare, [(0x1000, 0x3000)]);
+        assert!(got.skipped.is_empty());
+    }
+
+    /// With the switch off nothing is skipped, as before.
+    #[test]
+    fn with_the_switch_off_every_range_is_compared() {
+        let finals = [(0x1000, 0x3000)];
+        let got = plan(vec![(0x1000, 0x3000)], &finals, false);
+        assert_eq!(got.compare, [(0x1000, 0x3000)]);
+        assert!(got.skipped.is_empty());
+        assert_eq!(got.skipped_bytes(), 0);
+    }
+
+    /// Empty and inverted ranges are not a compare at all.
+    #[test]
+    fn empty_ranges_are_left_out() {
+        let got = plan(vec![(0x1000, 0x1000), (0x2000, 0x1000), (0x3000, 0x3100)], &[], true);
+        assert_eq!(got.compare, [(0x3000, 0x3100)]);
+        assert!(got.skipped.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod skip_compare_tests {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    /// The copy's own check: a whole range `finals` covers is skipped, one
+    /// with a gap is not, the switch off compares it, and a landing note —
+    /// what ends a final range when the card's bytes are put into title
+    /// memory (`watch::landing` -> `watch::writing` -> `finals::written`)
+    /// — makes it compared again.
+    #[test]
+    fn a_range_is_skipped_exactly_while_finals_covers_it() {
+        // SAFETY: a fresh allocation of four pages, ours alone.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!at.is_null(), "pages for the test");
+        let region = at as usize;
+        let copy = super::Shadow::unbacked(region as u64, at, 4 * 0x1000, false);
+        let len = 0x2000usize;
+
+        // Nothing is final yet: the compare is kept.
+        assert!(!copy.compare_skippable(region, len, true));
+
+        crate::finals::make(crate::finals::Class::WcHeap, region, region + len, region);
+        assert!(copy.compare_skippable(region, len, true));
+        // A part of it, and a range past it with a gap.
+        assert!(copy.compare_skippable(region + 0x100, 0x100, true));
+        assert!(!copy.compare_skippable(region, len + 0x100, true));
+        // The switch off keeps every range compared.
+        assert!(!copy.compare_skippable(region, len, false));
+
+        // The card's bytes landed in it: the landing note ends the final
+        // range, so the range is compared again.
+        crate::watch::landing(region + 0x800, 0x100);
+        assert!(!copy.compare_skippable(region, len, true));
+
+        // SAFETY: the allocation above, released once.
+        unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(test)]
@@ -5345,6 +5575,32 @@ impl Shadow {
         if !self.window && self.len >= 1 << 20 {
             BACK_CLASS[4].fetch_add((to - from) as u64, Ordering::Relaxed);
         }
+    }
+
+    /// Offsets of `[address, address + len)` of the copy were proven final
+    /// and left out of the CPU's comparison ([`compare_skippable`]): for the
+    /// frame line's counts, apart from those compared.
+    pub(crate) fn skipped_compare(&self, address: usize, len: usize) {
+        let (from, to) = self.inside(address, len);
+        if from >= to {
+            return;
+        }
+        let (bytes, ranges) = if self.window { (7, 8) } else { (9, 10) };
+        BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
+        BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the whole of `[address, address + len)` of the copy is title
+    /// memory [`crate::finals`] proves final, and so its CPU comparison can
+    /// be skipped (`skip`: [`skip_final_compare`]; false keeps every range
+    /// compared). The range is clamped to the copy, as
+    /// [`Shadow::copy_back_with`] clamps it.
+    pub(crate) fn compare_skippable(&self, address: usize, len: usize, skip: bool) -> bool {
+        if !skip || self.place.is_some() || self.gpu_only {
+            return false;
+        }
+        let (from, to) = self.inside(address, len);
+        from < to && crate::finals::whole(self.start as usize + from, to - from)
     }
 
     /// [`relay`]: the declared range `[address, address + len)` of a copy

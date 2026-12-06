@@ -4712,16 +4712,24 @@ struct RelayBack {
 
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    // Ranges `finals` proves final are left out: no shader write can land in
+    // them, so the compare would find nothing (the batch's readback of the
+    // copies, `find_all`, is skipped with them when none is left).
+    let skip = crate::shadow::skip_final_compare();
     for (shadow, declared) in back {
         if shadow.carded() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         join_ranges(&mut spans, declared.iter().copied());
-        for &(from, to) in &spans {
+        let plan = crate::shadow::compare_plan(spans, skip, |from, to| shadow.compare_skippable(from, to - from, skip));
+        for &(from, to) in &plan.skipped {
+            shadow.skipped_compare(from, to - from);
+        }
+        for &(from, to) in &plan.compare {
             shadow.relay_compared(from, to - from);
         }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        work.extend(plan.compare.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
     }
     RelayBack { work, found: None }
 }
@@ -5210,6 +5218,11 @@ fn hand_back(back: &[Declared]) {
     // Title memory in place: nothing to compare, its pages are noted
     // written (the submissions have run).
     in_place_landed(back.iter());
+    // Ranges `finals` proves final are left out: no shader write can land in
+    // them, so the compare would find nothing. When a batch is left with
+    // none, its readback (`find_all`, which reads every byte of it) is not
+    // made at all.
+    let skip = crate::shadow::skip_final_compare();
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
@@ -5227,13 +5240,23 @@ fn hand_back(back: &[Declared]) {
                     _ => spans.push((from, to)),
                 }
             }
-            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+            let plan = crate::shadow::compare_plan(spans, skip, |from, to| shadow.compare_skippable(from, to - from, skip));
+            for &(from, to) in &plan.skipped {
+                shadow.skipped_compare(from, to - from);
+            }
+            work.extend(plan.compare.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
         }
-        #[cfg(feature = "diagnostics")]
-        let scanning = std::time::Instant::now();
-        let found = crate::shadow::find_all(&work);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+        let found = if work.is_empty() {
+            // Nothing in the batch needs comparing: the readback is skipped.
+            Vec::new()
+        } else {
+            #[cfg(feature = "diagnostics")]
+            let scanning = std::time::Instant::now();
+            let found = crate::shadow::find_all(&work);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+            found
+        };
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
@@ -5266,7 +5289,11 @@ fn hand_back(back: &[Declared]) {
                 _ => spans.push((from, to)),
             }
         }
-        for (from, to) in spans {
+        let plan = crate::shadow::compare_plan(spans, skip, |from, to| shadow.compare_skippable(from, to - from, skip));
+        for &(from, to) in &plan.skipped {
+            shadow.skipped_compare(from, to - from);
+        }
+        for (from, to) in plan.compare {
             let written = shadow.copy_back(from, to - from);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
