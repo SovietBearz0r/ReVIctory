@@ -3608,29 +3608,173 @@ const FINAL_IDLE_MS: u64 = 2_000;
 #[cfg(windows)]
 const FINAL_IDLE_FRAMES: u64 = 4;
 
-/// Since the start: host copies let go because their title memory was final
-/// and nothing named them ([`release_final_copies`]), and their bytes.
+/// The gates [`release_final_copy`] weighs, in the order it asks them, one
+/// counter each: what a lap's line ([`log_release_line`]) says about the
+/// copies looked at and the copies kept, and why.
 #[cfg(windows)]
-static RELEASED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) mod release_reason {
+    /// Calls of the decision, from the staging pass and the sweep's walk.
+    pub(crate) const LOOKED: usize = 0;
+    /// Copies let go, and the bytes they gave back.
+    pub(crate) const RELEASED: usize = 1;
+    pub(crate) const RELEASED_BYTES: usize = 2;
+    /// Nothing has used the texture: no use to guard, nothing to lose.
+    pub(crate) const NEVER_USED: usize = 3;
+    /// The title does not fill it (a buffer, a target, depth or unordered
+    /// access): the copy holds what title memory never has.
+    pub(crate) const NOT_FILLED: usize = 4;
+    /// The host GPU copied into it or rendered to it.
+    pub(crate) const HOST_WROTE: usize = 5;
+    /// A list that recorded this copy and has not been reset holds it
+    /// (`HostList::states` keeps the copy itself), or a thread's use of it is
+    /// in flight: the shared count of the copy, above one.
+    pub(crate) const HELD_LIST: usize = 6;
+    /// A descriptor slot keeps the host texture (`HostHeap::kept`), or a
+    /// prelude keeps a copy it replaced: one COM reference each, and the
+    /// count cannot say which.
+    pub(crate) const HELD_SLOT: usize = 7;
+    /// No host copy is made: nothing to let go.
+    pub(crate) const NO_COPY: usize = 8;
+    /// Its memory is not title memory the title placed (or has no bytes): a
+    /// read could not bring it back.
+    pub(crate) const NO_PLACED_SOURCE: usize = 9;
+    /// Nothing asked for it for `FINAL_IDLE_MS` and `FINAL_IDLE_FRAMES`.
+    pub(crate) const NOT_IDLE: usize = 10;
+    /// Made level by level (`crate::tiles`).
+    pub(crate) const TILED: usize = 11;
+    /// Its larger levels come from the store (`crate::texstore`).
+    pub(crate) const PREFILLED: usize = 12;
+    /// Not filled from title memory after all (`HostTexture::filled`).
+    pub(crate) const NOT_FILLED_FROM_TITLE: usize = 13;
+    /// Final ranges are not tracked (`VICTORY_FINALS`): no coverage can be
+    /// known, so no copy can go, whatever else is true.
+    pub(crate) const NOT_TRACKED: usize = 14;
+    /// Active final ranges do not cover its source without a gap.
+    pub(crate) const NOT_FINAL: usize = 15;
+    /// Its title memory is not all mapped as the copy last saw it.
+    pub(crate) const NOT_MAPPED: usize = 16;
+    /// The sweep's limit was spent before this copy was reached.
+    pub(crate) const SWEEP_LIMIT: usize = 17;
+    /// The decision as a whole said no where every fact passed (never today:
+    /// the last word stays with [`super::only_a_cache`]).
+    pub(crate) const NOT_A_CACHE: usize = 18;
+    pub(crate) const REASONS: usize = 19;
+}
 
-/// Why [`release_final_copy`] did not let a copy go, since the start, in the
-/// order of the log line: copies looked at (the staging pass and the sweep's
-/// walk), of them those a list or slot holds, not only a cache, whose title
-/// memory is not final, and final but not all mapped.
+/// [`release_reason`] since the start.
 #[cfg(windows)]
-static RELEASE_REFUSED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static RELEASE: [std::sync::atomic::AtomicU64; release_reason::REASONS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; release_reason::REASONS];
+
+/// The counters as of the last line ([`log_release_line`]), for the change
+/// since then.
+#[cfg(windows)]
+static RELEASE_LINE: std::sync::Mutex<[u64; release_reason::REASONS]> =
+    std::sync::Mutex::new([0; release_reason::REASONS]);
+
+/// Counts one answer of the decision, [`release_final_copy`].
+#[cfg(windows)]
+fn counted(reason: usize) {
+    RELEASE[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// For the memory line: the host copies [`release_final_copies`] let go, and
 /// their bytes.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn released_after_upload() -> [u64; 2] {
-    [RELEASED[0].load(std::sync::atomic::Ordering::Relaxed), RELEASED[1].load(std::sync::atomic::Ordering::Relaxed)]
+    use release_reason::{RELEASED, RELEASED_BYTES};
+    use std::sync::atomic::Ordering::Relaxed;
+    [RELEASE[RELEASED].load(Relaxed), RELEASE[RELEASED_BYTES].load(Relaxed)]
 }
 
-/// For the memory line: [`RELEASE_REFUSED`].
+/// The five counts the memory line prints, from the counters in
+/// [`release_reason`]: copies looked at, those a list, a slot or a thread
+/// holds, those not only a cache, those whose title memory is not final, and
+/// those final but not all mapped. (The memory line is in diagnostics builds
+/// and the tests use it otherwise.)
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn refused_summary(counts: &[u64; release_reason::REASONS]) -> [u64; 5] {
+    use release_reason::*;
+    [
+        counts[LOOKED],
+        counts[HELD_LIST] + counts[HELD_SLOT],
+        counts[NEVER_USED]
+            + counts[NOT_FILLED]
+            + counts[HOST_WROTE]
+            + counts[NO_COPY]
+            + counts[NO_PLACED_SOURCE]
+            + counts[NOT_IDLE]
+            + counts[TILED]
+            + counts[PREFILLED]
+            + counts[NOT_FILLED_FROM_TITLE]
+            + counts[SWEEP_LIMIT]
+            + counts[NOT_A_CACHE],
+        counts[NOT_TRACKED] + counts[NOT_FINAL],
+        counts[NOT_MAPPED],
+    ]
+}
+
+/// For the memory line: [`refused_summary`] of [`RELEASE`].
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn release_refused() -> [u64; 5] {
-    RELEASE_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    use std::sync::atomic::Ordering::Relaxed;
+    refused_summary(&RELEASE.each_ref().map(|c| c.load(Relaxed)))
+}
+
+/// Logs, once a second while the release is on, what it looked at and why it
+/// kept the rest: every counter's change since the last line, then the totals
+/// since the start. Each copy counts under the first gate it failed, so one
+/// line of a lap reads: looked at N, let go M; the rest, by that gate.
+#[cfg(windows)]
+fn log_release_line() {
+    use release_reason::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 1_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let at = |i: usize| RELEASE[i].load(Relaxed);
+    let mut since = [0u64; REASONS];
+    {
+        let mut seen = RELEASE_LINE.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, was) in seen.iter_mut().enumerate() {
+            since[i] = at(i).saturating_sub(*was);
+            *was = at(i);
+        }
+    }
+    tracing::info!(
+        "host copy release (VICTORY_HOST_COPY_RELEASE=0 turns it off; final ranges tracked: {}), last second: looked \
+         at {}, let go {} ({} KiB); refused: held by a list {} (its states keep the copy), held by a slot {} (a COM \
+         reference), never used {}, the title does not fill it {}, the host wrote it {}, no host copy {}, no placed \
+         title memory {}, idle time not met {}, made level by level {}, prefilled from the store {}, final ranges not \
+         tracked {}, final ranges not covering {}, title memory not held or changed {}, the sweep's limit spent {}, not \
+         only a cache {}; since the start: {} looked at, {} let go ({} KiB)",
+        if crate::finals::on() { "yes" } else { "no (VICTORY_FINALS=1 tracks them)" },
+        since[LOOKED],
+        since[RELEASED],
+        since[RELEASED_BYTES] >> 10,
+        since[HELD_LIST],
+        since[HELD_SLOT],
+        since[NEVER_USED],
+        since[NOT_FILLED],
+        since[HOST_WROTE],
+        since[NO_COPY],
+        since[NO_PLACED_SOURCE],
+        since[NOT_IDLE],
+        since[TILED],
+        since[PREFILLED],
+        since[NOT_TRACKED],
+        since[NOT_FINAL],
+        since[NOT_MAPPED],
+        since[SWEEP_LIMIT],
+        since[NOT_A_CACHE],
+        at(LOOKED),
+        at(RELEASED),
+        at(RELEASED_BYTES) >> 10,
+    );
 }
 
 /// Copies [`release_final_copy`] may still let go this sweep, and the most a
@@ -3659,61 +3803,102 @@ fn copy_source(r: &Resource, host: &HostTexture) -> Option<(usize, u64)> {
 /// title memory that is final now ([`only_a_cache`]): its bytes can be read
 /// again, so a later use makes the copy anew and uploads all of it from title
 /// memory. Returns the bytes it gave back. Callers hold the table's lock (the
-/// address is live) and have asked nothing else of the copy.
+/// address is live) and have asked nothing else of the copy. Each way it can
+/// refuse counts once, in [`release_reason`], under the first gate it failed.
 #[cfg(windows)]
 fn release_final_copy(at: usize) -> Option<u64> {
+    use release_reason::*;
     use std::sync::atomic::Ordering::Relaxed;
-    RELEASE_REFUSED[0].fetch_add(1, Relaxed);
+    counted(LOOKED);
     // SAFETY: as in `let_go_idle` (the table's lock is held).
     let r = unsafe { &*(at as *const Resource) };
     let used = r.host.used.load(Relaxed);
-    if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
-        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+    if used == 0 {
+        counted(NEVER_USED);
+        return None;
+    }
+    if !fills(&r.desc) {
+        counted(NOT_FILLED);
+        return None;
+    }
+    if crate::texture::host_wrote(at) {
+        counted(HOST_WROTE);
         return None;
     }
     // (Nothing asked for it lately: the translation threads' guard.)
     if !crate::host::long_ago(used, FINAL_IDLE_MS, FINAL_IDLE_FRAMES) {
-        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+        counted(NOT_IDLE);
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    let (host, _) = made.as_ref()?;
-    let (from, bytes) = copy_source(r, host)?;
-    let held = std::sync::Arc::strong_count(host) != 1 || crate::host::references(&host.texture) != 1;
+    let Some((host, _)) = made.as_ref() else {
+        counted(NO_COPY);
+        return None;
+    };
+    if host.tiled.is_some() {
+        counted(TILED);
+        return None;
+    }
+    let Some((from, bytes)) = copy_source(r, host) else {
+        counted(NO_PLACED_SOURCE);
+        return None;
+    };
+    // (A list that recorded it and has not been reset holds the copy itself;
+    // a thread that asked for it and has not yet recorded its use is guarded
+    // by the idle time above, and shows here as one more count.)
+    if std::sync::Arc::strong_count(host) != 1 {
+        counted(HELD_LIST);
+        return None;
+    }
+    // (A descriptor slot keeps the host texture, a prelude one it replaced:
+    // one COM reference each. Both keep it alive; the count does not say
+    // which, though a slot is the one that stays.)
+    if crate::host::references(&host.texture) != 1 {
+        counted(HELD_SLOT);
+        return None;
+    }
     let mut facts = Cache {
         filled: host.filled,
-        level_by_level: host.tiled.is_some(),
+        level_by_level: false,
         from_store: host.prefill.lock().is_ok_and(|p| p.is_some()) || host.prefilled.load(Relaxed) > 0,
         host_wrote: false,
-        held,
+        held: false,
         idle: true,
         whole_final: false,
         mapped: false,
     };
-    if held {
-        RELEASE_REFUSED[1].fetch_add(1, Relaxed);
+    if !facts.filled {
+        counted(NOT_FILLED_FROM_TITLE);
         return None;
     }
-    if !only_a_cache(facts) {
-        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+    if facts.from_store {
+        counted(PREFILLED);
         return None;
     }
-    if !crate::finals::whole(from, bytes as usize) {
-        RELEASE_REFUSED[3].fetch_add(1, Relaxed);
+    // (`VICTORY_FINALS` off: nothing registers final ranges, so no range can
+    // cover the copy's source and the release cannot fire. Said here rather
+    // than counted as "not final", which would blame the copy's memory.)
+    if !crate::finals::on() {
+        counted(NOT_TRACKED);
         return None;
     }
-    facts.whole_final = true;
+    facts.whole_final = crate::finals::whole(from, bytes as usize);
+    if !facts.whole_final {
+        counted(NOT_FINAL);
+        return None;
+    }
     facts.mapped = title_backing(r, host) == crate::vram::Backing::Held;
     if !facts.mapped {
-        RELEASE_REFUSED[4].fetch_add(1, Relaxed);
+        counted(NOT_MAPPED);
         return None;
     }
     if !only_a_cache(facts) {
-        RELEASE_REFUSED[2].fetch_add(1, Relaxed);
+        counted(NOT_A_CACHE);
         return None;
     }
     // (At most so many a sweep: the sweep's own limit, for the same reason.)
     if RELEASE_LEFT.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_err() {
+        counted(SWEEP_LIMIT);
         return None;
     }
     let (host, _) = made.take()?;
@@ -3728,8 +3913,8 @@ fn release_final_copy(at: usize) -> Option<u64> {
         RETIRED_TEXTURE_BYTES.fetch_add(host.bytes, Relaxed);
     }
     let given = host.bytes;
-    RELEASED[0].fetch_add(1, Relaxed);
-    RELEASED[1].fetch_add(given, Relaxed);
+    RELEASE[RELEASED].fetch_add(1, Relaxed);
+    RELEASE[RELEASED_BYTES].fetch_add(given, Relaxed);
     crate::vram::let_go(1, given, false);
     crate::host::retire(host);
     Some(given)
@@ -3742,12 +3927,17 @@ fn release_final_copy(at: usize) -> Option<u64> {
 /// (`crate::texture::staged_resources`), and of them those nothing names any
 /// more and whose bytes are final go. [`let_go_idle`]'s walk in parts looks
 /// at the rest in turn. Called once a second with the sweep;
-/// `VICTORY_HOST_COPY_RELEASE=0` lets nothing go.
+/// `VICTORY_HOST_COPY_RELEASE=0` lets nothing go. What it looked at, what it
+/// let go and which gate kept the rest is logged once a second
+/// ([`log_release_line`]).
 #[cfg(windows)]
 fn release_final_copies() {
     if !release_final_on() {
         return;
     }
+    // (What the release looked at since the last second, and why it kept the
+    // rest: one line, before the passes, whether or not anything is staged.)
+    log_release_line();
     let staged = crate::texture::staged_resources();
     if staged.is_empty() {
         return;
@@ -3773,6 +3963,18 @@ fn release_final_copies() {
             )
         });
     }
+}
+
+/// Where the sweep's walk in parts starts at its next pass: past the copy
+/// this one ended on, after a whole part; at the table's start when the part
+/// reached the end of the table, or stopped early, or looked at nothing.
+/// (The table is ordered by address, and that is not the order the copies are
+/// used in: a start left past the last address would never move again, and
+/// every copy before it — the ones whose lists and slots have let go of them
+/// by now — would not be looked at for the rest of the run.)
+#[cfg(windows)]
+pub(crate) const fn next_from(walked: usize, part: usize, last: usize) -> usize {
+    if part != 0 && walked == part { last.saturating_add(1) } else { 0 }
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
@@ -4023,18 +4225,19 @@ pub(crate) fn let_go_idle() {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
+    // (Read after the walk, while `look` still borrows what it changes.)
+    let looked = std::sync::atomic::AtomicUsize::new(0);
+    // The last copy the walk in parts looked at (`next_from`).
+    let last = std::sync::atomic::AtomicUsize::new(0);
     let began = std::time::Instant::now();
     let max_evict_per_tick: u64 = if drain { 4096 } else { 1024 };
     let max_sweep_us: u128 = if drain { 10_000 } else { 4_000 };
     let mut look = |at: usize, gives: Option<u64>| {
-        if given >= most || went >= max_evict_per_tick || (went > 0 && looked & 31 == 0 && began.elapsed().as_micros() >= max_sweep_us) {
+        if given >= most || went >= max_evict_per_tick || (went > 0 && looked.load(Relaxed) & 31 == 0 && began.elapsed().as_micros() >= max_sweep_us) {
             return false;
         }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
+        looked.fetch_add(1, Relaxed);
+        last.store(at, Relaxed);
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -4095,6 +4298,11 @@ pub(crate) fn let_go_idle() {
     };
     if part > 0 {
         in_parts(&TEXTURES, &TEXTURES_WANTED, parts, from, part, |at| look(at, None));
+        // (A ring: the table is ordered by address, which is not the order
+        // the copies are used in, so a start left past the last address
+        // would never move again and the copies behind it would not be
+        // looked at for the rest of the run.)
+        FROM.store(next_from(looked.load(Relaxed), part, last.load(Relaxed)), Relaxed);
     }
     in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &by_age, |c| c.0, |&(at, gives)| look(at, gives));
     SWEPT_US[0].fetch_add(1, Relaxed);

@@ -1973,3 +1973,51 @@ fn a_host_copy_goes_after_upload_only_as_a_cache_of_final_title_memory() {
         assert!(!only_a_cache(kept), "{what}: it is not only a cache");
     }
 }
+
+/// The release counts one thing per gate it refuses at, and the memory
+/// line's five counts are those gates grouped.
+#[cfg(windows)]
+#[test]
+fn the_release_counts_one_reason_for_each_gate() {
+    use crate::resource::release_reason::*;
+    let mut c = [0u64; REASONS];
+    c[LOOKED] = 100;
+    c[RELEASED] = 1;
+    c[RELEASED_BYTES] = 4096;
+    c[HELD_LIST] = 1;
+    c[HELD_SLOT] = 20;
+    c[NEVER_USED] = 2;
+    c[NOT_FILLED] = 3;
+    c[HOST_WROTE] = 4;
+    c[NO_COPY] = 5;
+    c[NO_PLACED_SOURCE] = 6;
+    c[NOT_IDLE] = 7;
+    c[TILED] = 8;
+    c[PREFILLED] = 9;
+    c[NOT_FILLED_FROM_TITLE] = 10;
+    c[NOT_TRACKED] = 11;
+    c[NOT_FINAL] = 12;
+    c[NOT_MAPPED] = 13;
+    c[SWEEP_LIMIT] = 14;
+    c[NOT_A_CACHE] = 15;
+    assert_eq!(
+        crate::resource::refused_summary(&c),
+        [100, 21, 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 14 + 15, 11 + 12, 13]
+    );
+}
+
+/// The sweep's walk in parts comes back to the table's start instead of
+/// staying past its last address for the rest of the run.
+#[cfg(windows)]
+#[test]
+fn the_sweeps_walk_starts_over_after_the_tables_end() {
+    use crate::resource::next_from;
+    // A whole part: past the copy it ended on.
+    assert_eq!(next_from(8192, 8192, 0x1234), 0x1235);
+    // The table ended before the part did: the next pass starts again.
+    assert_eq!(next_from(300, 8192, 0x1234), 0);
+    // A start past the last address looked at nothing: it must not stay.
+    assert_eq!(next_from(0, 8192, 0), 0);
+    // A walk of the whole table each sweep has no resume point.
+    assert_eq!(next_from(500, usize::MAX, 0x1234), 0);
+}
