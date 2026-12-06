@@ -174,6 +174,45 @@ pub(crate) fn whole(from: usize, len: usize) -> bool {
     }
 }
 
+/// The class of the active final ranges that cover `[from, from + len)`
+/// without a gap, `from` named as the CPU may name it (a Window-A address;
+/// mapped to its Window-B alias as [`streamed_placed`] keeps the ranges
+/// there), or `None` if any byte of it is not final.
+///
+/// A texture's bytes often span several streamed chunks, so the ranges are
+/// taken together. `Some(Class::WcHeap)` if any of them is of that class: a
+/// write-combined heap buffer is not memory to hand back to the OS
+/// (`crate::title_pages`), whatever else covers it. `None` with final ranges
+/// untracked, for an empty range, and where no set of them covers it:
+/// callers treat that as "not known to be final".
+pub(crate) fn whole_class(from: usize, len: usize) -> Option<Class> {
+    if len == 0 || !on() {
+        return None;
+    }
+    let to = from.checked_add(len)?;
+    let (mut at, end) = match stream_alias(from) {
+        Some(bound) => (bound, bound.checked_add(len)?),
+        None => (from, to),
+    };
+    let map = finals_read();
+    let mut class = Class::Streamed;
+    loop {
+        // (Ranges are disjoint and keyed by their start: the one that
+        // covers an address is the last one that starts at or before it.)
+        let (_, f) = map.range(..=at).next_back()?;
+        if f.start > at || f.end <= at {
+            return None;
+        }
+        if f.class == Class::WcHeap {
+            class = Class::WcHeap;
+        }
+        at = f.end;
+        if at >= end {
+            return Some(class);
+        }
+    }
+}
+
 fn finals_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
     FINALS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -942,5 +981,37 @@ mod tests {
 
         // SAFETY: the allocation above, released once.
         unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// `whole_class` answers for exactly what active final ranges cover,
+    /// taken together across several chunks, and names write-combined heap
+    /// memory as such however the rest is covered; a gap, a byte outside, an
+    /// empty range and a released range are `None`.
+    #[test]
+    fn a_covered_range_reports_its_class() {
+        // Outside the pager's windows another test sets (0x7000_0000_0000 +
+        // 0x1000_0000): no Window-A alias of it is mapped.
+        let at = 0x7600_0000_0000usize;
+        make(Class::Streamed, at, at + 0x8000, at);
+        assert_eq!(whole_class(at, 0x8000), Some(Class::Streamed));
+        assert_eq!(whole_class(at + 0x100, 0x100), Some(Class::Streamed));
+        assert_eq!(whole_class(at, 0x8001), None);
+        assert_eq!(whole_class(at - 1, 1), None);
+        assert_eq!(whole_class(at, 0), None);
+
+        // A texture's bytes span chunks: two adjacent ones cover it together.
+        make(Class::Streamed, at + 0x8000, at + 0x1_0000, at);
+        assert_eq!(whole_class(at, 0x1_0000), Some(Class::Streamed));
+
+        // A WC-heap range over part of it makes the whole answer say so: the
+        // streamed ranges it replaced are gone, so the prefix is placed again.
+        make(Class::WcHeap, at + 0x4000, at + 0xc000, at);
+        make(Class::Streamed, at, at + 0x4000, at);
+        assert_eq!(whole_class(at, 0xc000), Some(Class::WcHeap));
+        assert_eq!(whole_class(at, 0xd000), None);
+
+        // An ended range (the title wrote it, or released it) is not final.
+        written(at, 0x1_0000);
+        assert_eq!(whole_class(at, 0x100), None);
     }
 }

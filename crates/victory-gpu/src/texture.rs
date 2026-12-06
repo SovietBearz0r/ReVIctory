@@ -1533,6 +1533,13 @@ impl PreludeUpload {
             let after = crate::host::submissions().0 + crate::queue::queued() + 1;
             self.staging.note_filled(&self.copy, after);
         }
+        // The upload is final: the staging buffer holds what was read, so the
+        // title's pages behind it are not needed again until the title writes
+        // them or the texture is hashed again. Hand back those of them that
+        // are safe to (`crate::title_pages`: final, not write-combined, not
+        // mapped for a GPU write, not held, and backed by a page the OS can
+        // bring back).
+        crate::title_pages::uploaded(self.staging.memory as usize, self.staging.read);
         Some(first_upload)
     }
 
@@ -1948,6 +1955,10 @@ impl Staging {
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
+        // While this reads title memory, its pages are not handed back:
+        // another texture whose upload is done may be giving them back now
+        // (`crate::title_pages`).
+        let _reading = crate::title_pages::hold(self.memory as usize, self.read);
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
         #[cfg(feature = "diagnostics")]

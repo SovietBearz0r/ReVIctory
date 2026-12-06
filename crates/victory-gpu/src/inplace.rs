@@ -249,6 +249,9 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     }
     let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    // The card reaches these pages in place, reads and writes alike: their
+    // pages are never handed back to the OS (`crate::title_pages`).
+    crate::title_pages::gpu_mapped(at as usize, bytes as usize);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap, gpu, bias: start - at })

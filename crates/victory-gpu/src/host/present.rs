@@ -340,6 +340,7 @@ impl Meter {
             joints::line(frames);
             crate::queues::line(frames);
             crate::finals::line(frames);
+            crate::title_pages::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);

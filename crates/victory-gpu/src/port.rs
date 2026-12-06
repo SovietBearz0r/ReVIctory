@@ -206,6 +206,9 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
     match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
         Ok(heap) => {
+            // The card reads and writes this stretch in place: its pages are
+            // never handed back to the OS (`crate::title_pages`).
+            crate::title_pages::gpu_mapped(first as usize, bytes as usize);
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
