@@ -1,2 +1,14 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# x86-64-v3 for title-code codegen (AVX2 + FMA + BMI1/BMI2 + F16C/MOVBE),
+# as LARP #644 does. This is the documented hardware floor, not a new one:
+# `README.md` requires an AVX2 CPU, `apps/victory/src/run.rs` refuses to start
+# without AVX2, and every shipping AVX2 CPU (Haswell / Excavator / Zen 1 and
+# newer) is x86-64-v3. Set on the target triple (not one profile) because the
+# `diag` profile is what in-game benches measure while `release` is what ships;
+# runtime AVX-512/AVX2 dispatch in `victory-recomp`/`victory-formats` is
+# `#[target_feature]` + `is_x86_feature_detected!` and is unaffected.
+# Revert this block to restore rustc's baseline `x86-64` CPU.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

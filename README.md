@@ -45,6 +45,11 @@
 ## Requirements
 
 - **OS & CPU:** Windows 10 or Windows 11 (x64) with an **AVX2**-capable CPU.
+  Builds from this tree target the **x86-64-v3** baseline (`-C target-cpu=x86-64-v3`
+  in `.cargo/config.toml`, LARP #644): every shipping AVX2 CPU — Intel Haswell,
+  AMD Excavator / Zen 1 and newer — is already x86-64-v3, so this does not raise
+  the documented floor. The pre-flight check in `apps/victory/src/run.rs` still
+  refuses to start without AVX2.
   - **Windows 10 users:** The in-box D3D12 runtime stops at Shader Model 6.5 and rejects
     directly indexed descriptor heaps. On startup, the launcher detects this automatically
     and offers a **one-click download and install** of the
@@ -96,6 +101,10 @@
    ```powershell
    cargo build --locked --release -p victory
    ```
+
+   The release profile uses fat LTO with one codegen unit (LARP #644), so the final
+   link takes several minutes; the `diag` build in Option B stays un-LTO'd and much
+   faster to rebuild for day-to-day work and benchmarks.
 
 3. **Launch `victory.exe`:** Drop `target\release\victory.exe` into your title folder
    and double-click it (no sidecar DLLs needed — AMD FidelityFX 2.4.0 and NVIDIA

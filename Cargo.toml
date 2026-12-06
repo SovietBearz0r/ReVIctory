@@ -78,12 +78,19 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
+# Fat LTO, as LARP #644 does: every title call crosses the `victory-hle` ->
+# `victory-gpu` line and the hottest paths span several crates, so thin LTO's
+# per-crate summaries miss cross-crate inlining. `codegen-units = 1` gives the
+# same whole-program view to the codegen stage. Cost is link time only; set
+# this back to "thin" for a faster build at some final-binary performance.
+lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
+# LTO stays off here on purpose: `diag` is what `scripts\bench.ps1` measures
+# and benches iterate on it, so fat LTO would multiply every build.
 [profile.diag]
 inherits = "release"
 lto = false
