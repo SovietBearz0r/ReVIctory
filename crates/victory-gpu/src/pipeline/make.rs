@@ -882,6 +882,7 @@ fn wait(p: &Pending, frame: u64) {
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
+            key = p.key,
             ms = waited.as_millis() as u64,
             kind = p.stall_kind(),
             rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets),
@@ -891,6 +892,7 @@ fn wait(p: &Pending, frame: u64) {
         );
     } else if waited >= Duration::from_millis(50) {
         tracing::info!(
+            key = p.key,
             ms = waited.as_millis() as u64,
             kind = p.stall_kind(),
             rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets),

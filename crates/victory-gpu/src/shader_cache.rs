@@ -40,6 +40,42 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static PACK: OnceLock<ShaderPack> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static WARM_TIMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Actual translation calls, elapsed microseconds, measured CPU
+/// microseconds, and calls for which both CPU timestamps were available.
+static WARM_TRANSLATION: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn warm_translation_counts() -> [u64; 4] {
+    WARM_TRANSLATION.each_ref().map(|value| value.load(Ordering::Relaxed))
+}
+
+pub(crate) fn with_warm_timing<T>(enabled: bool, work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WARM_TIMING.set(self.0);
+        }
+    }
+
+    let _restore = Restore(WARM_TIMING.replace(enabled));
+    work()
+}
+
+fn translation_cpu_ticks() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the pseudo handle refers to this thread and the output pointers
+    // are distinct, writable FILETIMEs.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (ok != 0).then(|| ticks(kernel) + ticks(user))
+}
 /// Hits on entries an earlier build of the translator made (served as they
 /// are, or when refreshing translated again); of those translated again,
 /// how many came out different.
@@ -674,7 +710,23 @@ pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<Ho
 
 fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
-        let run = || victory_shader::emit::translate(c);
+        let run = || {
+            let _span = crate::timeline::span("pipeline: translate shader source on cache miss");
+            if !WARM_TIMING.get() {
+                return victory_shader::emit::translate(c);
+            }
+            let cpu_before = translation_cpu_ticks();
+            let start = std::time::Instant::now();
+            let result = victory_shader::emit::translate(c);
+            let elapsed = start.elapsed();
+            WARM_TRANSLATION[0].fetch_add(1, Ordering::Relaxed);
+            WARM_TRANSLATION[1].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+            if let (Some(before), Some(after)) = (cpu_before, translation_cpu_ticks()) {
+                WARM_TRANSLATION[2].fetch_add(after.saturating_sub(before) / 10, Ordering::Relaxed);
+                WARM_TRANSLATION[3].fetch_add(1, Ordering::Relaxed);
+            }
+            result
+        };
         match mask {
             Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
             None => run(),

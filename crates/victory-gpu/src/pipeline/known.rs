@@ -595,7 +595,22 @@ impl WarmWorker {
         let stop = AtomicBool::new(false);
         let refused = Mutex::new(Vec::new());
         let shader_fn = |stage: &'static str, hash: &[u8; 32]| self.load_shader(stage, hash);
-        let work = |one: bool| {
+        let report = std::env::var_os("VICTORY_WARM_STDERR").is_some_and(|v| v == "1");
+        let costs = || {
+            let [calls, translator_us, translator_cpu_us, cpu_samples] = crate::shader_cache::warm_translation_counts();
+            let (hits, misses) = crate::shader_cache::counts();
+            let (_, paths) = super::library_counts();
+            use super::library::{DRIVER_CACHE, FRESH, FROM_LIBRARY, LIBRARY_COMPILED};
+            [
+                calls, translator_us, translator_cpu_us, cpu_samples, hits, misses,
+                paths[DRIVER_CACHE][0] + paths[FRESH][0],
+                paths[DRIVER_CACHE][1] + paths[FRESH][1],
+                paths[FROM_LIBRARY][0] + paths[LIBRARY_COMPILED][0],
+                paths[FROM_LIBRARY][1] + paths[LIBRARY_COMPILED][1],
+            ]
+        };
+        let before = report.then(|| (std::time::Instant::now(), costs()));
+        let work = |one: bool| crate::shader_cache::with_warm_timing(report, || {
             while !stop.load(Ordering::Relaxed) {
                 let at = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&n) = which.get(at) else { return };
@@ -626,7 +641,7 @@ impl WarmWorker {
                     return;
                 }
             }
-        };
+        });
         let threads = threads.clamp(1, which.len().max(1));
         if threads == 1 {
             work(false);
@@ -642,6 +657,18 @@ impl WarmWorker {
                     s.spawn(|| work(false));
                 }
             });
+        }
+        if let Some((began, prior)) = before {
+            let current = costs();
+            let [calls, translator_us, translator_cpu_us, cpu_samples, hits, misses, pso_creates, pso_create_us, pso_loads, pso_load_us] =
+                std::array::from_fn(|i| current[i].saturating_sub(prior[i]));
+            eprintln!(
+                "WARM_TRANSLATION shaders={calls} shader_cache_hits={hits} shader_cache_misses={misses} \
+                 translator_us={translator_us} translator_cpu_us={translator_cpu_us} cpu_samples={cpu_samples} \
+                 pso_creates={pso_creates} pso_create_us={pso_create_us} pso_loads={pso_loads} pso_load_us={pso_load_us} \
+                 batch_wall_us={}",
+                began.elapsed().as_micros()
+            );
         }
         refused.into_inner().unwrap_or_else(|e| e.into_inner())
     }
