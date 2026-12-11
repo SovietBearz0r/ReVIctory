@@ -949,6 +949,8 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        #[cfg(feature = "profiling")]
+        let _finish = victory_dxil::profile::span("module.finish");
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1362,7 +1364,11 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         self.m.f32_denorm = super::f32_denorm();
-        let bitcode = self.m.write();
+        let bitcode = {
+            #[cfg(feature = "profiling")]
+            let _write = victory_dxil::profile::span("module.write");
+            self.m.write()
+        };
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

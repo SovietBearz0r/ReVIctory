@@ -157,6 +157,8 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    #[cfg(feature = "profiling")]
+    let _lower = victory_dxil::profile::span("lower");
     #[cfg(test)]
     record_test_ops(parts);
     lower_counted(parts, counted_in_threads(parts))
@@ -214,7 +216,11 @@ fn counted_in_threads(parts: &Parts) -> bool {
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     // (without `VICTORY_HW_RT=1` the plan is empty: the program is lowered
     // as it always was, `lower_with` with nothing lifted)
-    let plan = rayquery::analyze(parts);
+    let plan = {
+        #[cfg(feature = "profiling")]
+        let _analysis = victory_dxil::profile::span("lower.ray_query_analysis");
+        rayquery::analyze(parts)
+    };
     if !plan.is_active() {
         let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
         l.ray_queries = plan.counts();
@@ -248,7 +254,16 @@ fn lower_with(parts: &Parts, counted: bool, plan: rayquery::Plan) -> Result<Lowe
     let mut plan = Some(plan);
     loop {
         let rq = plan.take().unwrap_or_default();
-        match Lower::new_with(parts, &bad, rq).run(counted) {
+        let result = {
+            #[cfg(feature = "profiling")]
+            let _attempt = victory_dxil::profile::span(if bad.is_empty() {
+                if lift { "lower.attempt.lifted_first" } else { "lower.attempt.software_first" }
+            } else {
+                "lower.attempt.phi_retry"
+            });
+            Lower::new_with(parts, &bad, rq).run(counted)
+        };
+        match result {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {

@@ -80,11 +80,22 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
-    if grown_slots() {
+    #[cfg(feature = "profiling")]
+    let _decode = victory_dxil::profile::span("decode");
+    #[cfg(feature = "profiling")]
+    let lazy = victory_dxil::profile::decoder().unwrap_or_else(grown_slots);
+    #[cfg(not(feature = "profiling"))]
+    let lazy = grown_slots();
+    let decoded = if lazy {
         decode_grown_slots(code)
     } else {
         decode_indexed(code)
+    };
+    #[cfg(feature = "profiling")]
+    if let Ok(instructions) = &decoded {
+        victory_dxil::profile::instructions(instructions.len());
     }
+    decoded
 }
 
 /// `VICTORY_DECODE_SLOTS_LAZY=1`: the decode index (word offset to position in

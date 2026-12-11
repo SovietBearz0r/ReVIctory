@@ -1919,3 +1919,26 @@ fn countbits_mask_pair_and_select_facts_fold() {
     });
     assert!(!has_17336, "add/sub constant pair should cancel");
 }
+
+#[cfg(feature = "profiling")]
+#[test]
+fn one_lookup_merge_writes_identical_large_modules() {
+    fn build(use_entry: bool) -> (Vec<u8>, usize) {
+        let Kit { mut m, b, pure, writes, .. } = kit();
+        let zero = m.i32(0);
+        for n in 1..=2048 {
+            let at = m.i32(n);
+            let first = m.call(b, pure, vec![zero, at]);
+            let repeated = m.call(b, pure, vec![zero, at]);
+            m.call(b, writes, vec![first, repeated]);
+        }
+        m.terminate(b, Term::Ret);
+        let ((), profile) = crate::profile::collect(true, use_entry, || m.optimise(REUSE));
+        assert!(profile.stages["opt.merge"].calls > 0);
+        (m.write(), body(&m, b))
+    }
+
+    let baseline = build(false);
+    assert_eq!(baseline.1, 4096);
+    assert_eq!(build(true), baseline);
+}

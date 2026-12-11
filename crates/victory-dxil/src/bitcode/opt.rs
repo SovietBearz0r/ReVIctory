@@ -337,6 +337,15 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub fn optimise(&mut self, passes: u32) {
+        #[cfg(feature = "profiling")]
+        let _optimise = crate::profile::span("module.optimise");
+        macro_rules! time_pass {
+            ($pass:literal, $call:expr) => {{
+                #[cfg(feature = "profiling")]
+                let _pass = crate::profile::span($pass);
+                $call
+            }};
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -345,19 +354,19 @@ impl Module {
                 // (What is finite is looked at again once a round has joined
                 // the values it made the same.)
                 self.nonfinite_cache = None;
-                let mut changed = self.merge(passes);
+                let mut changed = time_pass!("opt.merge", self.merge(passes));
                 if passes & FOLD != 0 {
-                    changed |= self.narrow_guarded_selects();
-                    changed |= self.prune();
-                    changed |= self.simplify_cfg();
+                    changed |= time_pass!("opt.narrow_guarded_selects", self.narrow_guarded_selects());
+                    changed |= time_pass!("opt.prune", self.prune());
+                    changed |= time_pass!("opt.simplify_cfg", self.simplify_cfg());
                 }
                 if passes & REUSE != 0 {
-                    changed |= self.hoist_loop_invariant(passes & DOM_LOADS != 0);
-                    changed |= self.hoist_heap_handles();
+                    changed |= time_pass!("opt.hoist_loop_invariant", self.hoist_loop_invariant(passes & DOM_LOADS != 0));
+                    changed |= time_pass!("opt.hoist_heap_handles", self.hoist_heap_handles());
                 }
                 if passes & FOLD != 0 {
-                    changed |= self.fold_uniform_wave_reads();
-                    changed |= self.collapse_invariant_wave_waterfalls();
+                    changed |= time_pass!("opt.fold_uniform_wave_reads", self.fold_uniform_wave_reads());
+                    changed |= time_pass!("opt.collapse_invariant_wave_waterfalls", self.collapse_invariant_wave_waterfalls());
                 }
                 if !changed {
                     break;
@@ -365,9 +374,9 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
-            if passes & FOLD != 0 && self.simplify_cfg() {
-                self.drop_dead();
+            time_pass!("opt.drop_dead", self.drop_dead());
+            if passes & FOLD != 0 && time_pass!("opt.simplify_cfg", self.simplify_cfg()) {
+                time_pass!("opt.drop_dead", self.drop_dead());
             }
         }
     }
@@ -2961,13 +2970,23 @@ impl Module {
             return false;
         }
         let effects = self.effects();
-        let tree = self.dominator_tree();
-        let regions = (passes & DOM_LOADS != 0).then(|| self.srv_memory_regions(&tree, &effects));
+        let tree = {
+            #[cfg(feature = "profiling")]
+            let _span = crate::profile::span("merge.dominators");
+            self.dominator_tree()
+        };
+        let regions = (passes & DOM_LOADS != 0).then(|| {
+            #[cfg(feature = "profiling")]
+            let _span = crate::profile::span("merge.memory_regions");
+            self.srv_memory_regions(&tree, &effects)
+        });
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
         if passes & FOLD != 0 {
+            #[cfg(feature = "profiling")]
+            let _span = crate::profile::span("merge.phis");
             let mut again = true;
             while again {
                 again = false;
@@ -3004,6 +3023,10 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
+        #[cfg(feature = "profiling")]
+        let entry_keys = crate::profile::merge_entry();
+        #[cfg(not(feature = "profiling"))]
+        let entry_keys = true;
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
@@ -3013,6 +3036,8 @@ impl Module {
             Leave(Vec<Key>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
+        #[cfg(feature = "profiling")]
+        let walk = crate::profile::span("merge.walk");
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
@@ -3129,13 +3154,27 @@ impl Module {
                     None
                 };
                 if let Some(key) = across {
-                    if let Some(&first) = known.get(&key) {
+                    let first = if entry_keys {
+                        match known.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(entry) => Some(*entry.get()),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                added.push(entry.key().clone());
+                                entry.insert(V::Inst(i));
+                                None
+                            }
+                        }
+                    } else if let Some(&first) = known.get(&key) {
+                        Some(first)
+                    } else {
+                        known.insert(key.clone(), V::Inst(i));
+                        added.push(key);
+                        None
+                    };
+                    if let Some(first) = first {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -3168,9 +3207,13 @@ impl Module {
                 steps.push(Step::Enter(c));
             }
         }
+        #[cfg(feature = "profiling")]
+        drop(walk);
         if !changed {
             return false;
         }
+        #[cfg(feature = "profiling")]
+        let _rewrite = crate::profile::span("merge.rewrite_uses");
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {

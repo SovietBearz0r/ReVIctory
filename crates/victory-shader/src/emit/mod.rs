@@ -727,6 +727,8 @@ pub struct UserData {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_retried(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
+            #[cfg(feature = "profiling")]
+            let _retry = victory_dxil::profile::span("retry.constant_mask");
             structure::without_live_quads(|| translate_retried(container))
         }
         other => other,
@@ -736,9 +738,13 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+            #[cfg(feature = "profiling")]
+            let _retry = victory_dxil::profile::span("retry.first_half");
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            #[cfg(feature = "profiling")]
+            let _retry = victory_dxil::profile::span("retry.mask_elsewhere");
             lower::with_mask_ops_on_numbers(|| translate_plain(container))
         }
         other => other,

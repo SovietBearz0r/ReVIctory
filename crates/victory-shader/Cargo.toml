@@ -13,6 +13,7 @@ thiserror.workspace = true
 zlib-rs.workspace = true
 
 [features]
+profiling = ["victory-dxil/profiling"]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).

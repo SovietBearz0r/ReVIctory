@@ -2,3 +2,5 @@
 //! census.
 
 pub mod bitcode;
+#[cfg(feature = "profiling")]
+pub mod profile;
